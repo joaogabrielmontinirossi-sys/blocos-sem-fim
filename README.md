@@ -39,7 +39,7 @@ Depois de aberta uma vez, a versão web funciona sem internet.
 Funciona como nos outros aplicativos da família:
 
 1. **Pasta do Google Drive para computador** (só no `.exe`): grava `blocos-sem-fim-sync.json` em `Meu Drive\BlocosSemFim` a cada alteração. Se o Google Drive para computador estiver instalado, já começa ligada; em **Mais › Sincronização** dá para desativar, trocar de conta ou escolher outra pasta.
-2. **Conta Google** (`.exe`, site e celular): o mesmo arquivo fica na área privada do aplicativo no seu Google Drive. Usa o mesmo "ID do cliente OAuth" dos outros aplicativos; para o `.exe`, acrescente a origem `http://localhost:47896`.
+2. **Conta Google** (`.exe`, site e celular): o mesmo arquivo fica na área privada do aplicativo no seu Google Drive. Opcional: ligando “Pasta visível no Drive” no Pepsi Doidão Workspace, ele vai para a pasta “Pepsi Doidão Workspace” (a cópia da área privada fica de backup). Usa o mesmo "ID do cliente OAuth" dos outros aplicativos; para o `.exe`, acrescente a origem `http://localhost:47896`.
 
 Alterações feitas em dois aparelhos são mescladas peça por peça: vale a versão mais recente de cada uma, e as exclusões também são propagadas. Se duas peças postas em aparelhos diferentes ocuparem o mesmo lugar, fica a mais nova. A posição da câmera fica só no aparelho.
 

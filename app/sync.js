@@ -1,7 +1,87 @@
 'use strict';
+/* ---------- Pasta visível no Google Drive (Pepsi Doidão Workspace) ----------
+   Ligado no Workspace (opção "Pasta visível no Drive"), os dados ficam em "Meu Drive / Pepsi Doidão Workspace / <app>-sync.json",
+   onde você (e o Claude) conseguem ver. Antes ficavam escondidos na área privada do app.
+   - Na primeira vez, o arquivo da área privada é COPIADO para a pasta. O original nunca é apagado: vira cópia de segurança.
+   - Se a conexão ainda não tem a permissão nova, tudo continua como antes, na área privada.
+   - "<app>-claude.json", na mesma pasta, é a caixa de entrada do Claude: o app só lê e mescla do jeito de sempre; nunca apaga.
+   O mesmo bloco está em todos os apps; mudou aqui, mude nos outros. */
+const PDW = (function () {
+  const FOLDER = 'Pepsi Doidão Workspace', FM = 'application/vnd.google-apps.folder';
+  const KEY = 'pdw-on', BASE = 'https://www.googleapis.com/auth/drive.appdata';
+  // Desligado por padrão: quem não ligar no Workspace continua exatamente como antes (só a área privada, mesma permissão).
+  const isOn = () => { try { return localStorage.getItem(KEY) === '1'; } catch (e) { return false; } };
+  const scopes = () => isOn() ? ['drive.appdata', 'drive.file', 'drive.readonly'].map(s => 'https://www.googleapis.com/auth/' + s).join(' ') : BASE;
+  const noScope = e => /insufficient.*scope|insufficientPermissions|ACCESS_TOKEN_SCOPE_INSUFFICIENT/i.test((e && e.message) || '');
+  const lock = (name, fn) => (typeof navigator !== 'undefined' && navigator.locks && navigator.locks.request) ? navigator.locks.request(name, fn) : fn();
+  async function list(gfetch, q, order) {
+    const r = await gfetch('drive/v3/files?q=' + encodeURIComponent(q) + '&orderBy=' + encodeURIComponent(order || 'createdTime') + '&pageSize=100&fields=files(id,name,modifiedTime)');
+    return r.ok ? ((await r.json()).files || []) : [];
+  }
+  async function privateId(gfetch, name) {
+    const r = await gfetch('drive/v3/files?spaces=appDataFolder&q=' + encodeURIComponent("name='" + name + "'") + '&fields=files(id)');
+    const j = r.ok ? await r.json() : {};
+    return (j.files && j.files[0] && j.files[0].id) || null;
+  }
+  async function create(gfetch, name, parent, body, type) {
+    const meta = { name, parents: [parent] };
+    if (parent !== 'appDataFolder') meta.appProperties = { pdw: name };
+    const form = new FormData();
+    form.append('metadata', new Blob([JSON.stringify(meta)], { type: 'application/json' }));
+    form.append('file', new Blob([body], { type: type || 'application/json' }));
+    return (await (await gfetch('upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: form })).json()).id;
+  }
+  // A pasta é achada pela marca que só este cliente OAuth enxerga, então uma pasta com o mesmo nome criada por outra pessoa não confunde.
+  function folder(gfetch) {
+    return lock('pdw-pasta', async () => {
+      const f = (await list(gfetch, "appProperties has { key='pdw' and value='pasta' } and trashed=false"))[0];
+      if (f) return f.id;
+      const r = await gfetch('drive/v3/files?fields=id', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: FOLDER, mimeType: FM, appProperties: { pdw: 'pasta' } }) });
+      return (await r.json()).id;
+    });
+  }
+  /* Onde está <name>. Devolve { id, parent, where }: id null = ainda não existe (crie com PDW.create em parent).
+     where 'private' = conexão antiga, sem a permissão nova: segue na área privada. */
+  async function locate(gfetch, name) {
+    if (!isOn()) return { id: await privateId(gfetch, name), parent: 'appDataFolder', where: 'private' };
+    let dir;
+    try { dir = await folder(gfetch); }
+    catch (e) { if (!noScope(e)) throw e; return { id: await privateId(gfetch, name), parent: 'appDataFolder', where: 'private' }; }
+    return lock('pdw-' + name, async () => {
+      const f = (await list(gfetch, "appProperties has { key='pdw' and value='" + name + "' } and '" + dir + "' in parents and trashed=false"))[0];
+      if (f) return { id: f.id, parent: dir, where: 'visible' };
+      // Migração: copia o conteúdo da área privada. Se a leitura falhar, gfetch lança erro e nada é criado.
+      const old = await privateId(gfetch, name);
+      if (old) {
+        const r = await gfetch('drive/v3/files/' + old + '?alt=media');
+        if (r.ok) { const body = await r.text(); if (body.trim()) return { id: await create(gfetch, name, dir, body), parent: dir, where: 'visible', migrated: true }; }
+      }
+      return { id: null, parent: dir, where: 'visible' };
+    });
+  }
+  /* Caixa de entrada do Claude (<app>-claude.json). Só devolve algo quando mudou desde a última vez que este aparelho aplicou.
+     Sem a permissão de leitura ampla, a busca volta vazia e nada acontece. */
+  async function inbox(gfetch, app, dir) {
+    if (!isOn() || !dir || dir === 'appDataFolder') return null;
+    const name = app + '-claude.json', key = 'pdw-inbox-' + name;
+    try {
+      const f = (await list(gfetch, "name='" + name + "' and '" + dir + "' in parents and trashed=false", 'modifiedTime desc'))[0];
+      if (!f) return null;
+      let seen = ''; try { seen = localStorage.getItem(key) || ''; } catch (e) {}
+      if (seen === f.id + '@' + f.modifiedTime) return null;
+      const r = await gfetch('drive/v3/files/' + f.id + '?alt=media');
+      if (!r.ok) return null;
+      return { text: await r.text(), key, mark: f.id + '@' + f.modifiedTime };
+    } catch (e) { console.warn('Caixa do Claude:', e); return null; }
+  }
+  function done(ib) { if (ib) try { localStorage.setItem(ib.key, ib.mark); } catch (e) {} }
+  function parse(ib) { try { return ib ? JSON.parse(ib.text) : null; } catch (e) { console.warn('Caixa do Claude inválida:', e); return null; } }
+  return { FOLDER, KEY, isOn, scopes, locate, create, inbox, done, parse, list, noScope };
+})();
+
 /* Blocos Sem Fim — sincronização.
    1) Pasta (só no programa de Windows): grava blocos-sem-fim-sync.json numa pasta do Google Drive para computador.
-   2) Conta Google (Windows, site e celular): guarda o mesmo arquivo na área do app no Google Drive.
+   2) Conta Google (Windows, site e celular): guarda o mesmo arquivo na área do app no Google Drive (ou na pasta “Pepsi Doidão Workspace”, se ligada no Workspace).
    Nos dois casos a mescla é por peça: vale a versão mais recente, e as exclusões são propagadas (ver merge() em app.js). */
 
 const GAPI = 'https://www.googleapis.com/';
@@ -68,7 +148,7 @@ const Sync = {
     if (!BSF.set.gClient) throw new Error('Informe o ID do cliente OAuth.');
     await Sync.gis();
     const tok = await new Promise((res, rej) => {
-      const c = google.accounts.oauth2.initTokenClient({ client_id: BSF.set.gClient.trim(), scope: 'https://www.googleapis.com/auth/drive.appdata', callback: r => r.error ? rej(new Error(r.error_description || r.error)) : res(r), error_callback: e => rej(new Error(e.type === 'popup_closed' ? 'A janela do Google foi fechada.' : e.type === 'popup_failed_to_open' ? 'O navegador bloqueou a janela do Google.' : (e.message || 'Falha na autorização.'))) });
+      const c = google.accounts.oauth2.initTokenClient({ client_id: BSF.set.gClient.trim(), scope: PDW.scopes(), callback: r => r.error ? rej(new Error(r.error_description || r.error)) : res(r), error_callback: e => rej(new Error(e.type === 'popup_closed' ? 'A janela do Google foi fechada.' : e.type === 'popup_failed_to_open' ? 'O navegador bloqueou a janela do Google.' : (e.message || 'Falha na autorização.'))) });
       c.requestAccessToken({ prompt: BSF.set.gWas ? '' : 'consent' });
     });
     Sync.g.token = tok.access_token; Sync.g.exp = Date.now() + (tok.expires_in - 90) * 1000; Sync.g.error = ''; Sync.g.file = null;
@@ -87,20 +167,19 @@ const Sync = {
     return r;
   },
   async driveSync() {
-    if (!Sync.g.file) { const j = await (await Sync.gfetch(`drive/v3/files?spaces=appDataFolder&q=${encodeURIComponent(`name='${NAME}'`)}&fields=files(id)`)).json(); Sync.g.file = (j.files && j.files[0] && j.files[0].id) || null; }
+    if (!Sync.g.file || Sync.g.where === 'private') { const at = await PDW.locate(Sync.gfetch, NAME); Sync.g.file = at.id; Sync.g.dir = at.parent; Sync.g.where = at.where; }
     let remote = null;
     if (Sync.g.file) { const r = await Sync.gfetch(`drive/v3/files/${Sync.g.file}?alt=media`); if (r.ok) remote = await r.json().catch(() => null); else Sync.g.file = null; }
     if (remote) BSF.merge(remote);
+    // caixa de entrada do Claude: mesma mescla de sempre
+    const ib = await PDW.inbox(Sync.gfetch, 'blocos-sem-fim', Sync.g.dir), extra = PDW.parse(ib);
+    if (extra) BSF.merge(extra);
     const local = BSF.payload();
-    if (remote && BSF.print(remote) === BSF.print(local)) return;
+    if (remote && BSF.print(remote) === BSF.print(local)) { PDW.done(ib); return; }
     const body = JSON.stringify(local);
     if (Sync.g.file) await Sync.gfetch(`upload/drive/v3/files/${Sync.g.file}?uploadType=media`, { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body });
-    else {
-      const form = new FormData();
-      form.append('metadata', new Blob([JSON.stringify({ name: NAME, parents: ['appDataFolder'] })], { type: 'application/json' }));
-      form.append('file', new Blob([body], { type: 'application/json' }));
-      Sync.g.file = (await (await Sync.gfetch('upload/drive/v3/files?uploadType=multipart&fields=id', { method: 'POST', body: form })).json()).id;
-    }
+    else Sync.g.file = await PDW.create(Sync.gfetch, NAME, Sync.g.dir || 'appDataFolder', body);
+    PDW.done(ib);
   },
 
   /* ---------- painel ---------- */
@@ -114,7 +193,7 @@ const Sync = {
       <div class="row">${Sync.drives.filter(d => d !== Sync.folder).map(d => `<button class="btn" data-act="use" data-path="${esc(d)}">Usar ${esc(d)}</button>`).join('')}
         <button class="btn" data-act="pick">Escolher pasta…</button>${Sync.on ? `<button class="btn" data-act="off">Desativar</button>` : ''}</div></section>` : ''}
     <section><h2>Conta Google (Windows, site e celular)</h2>
-      <p>${gOn ? `Conectada${Sync.g.error ? ' · ' + esc(Sync.g.error) : ''}. O arquivo ${NAME} fica na área privada do app no seu Google Drive.` : 'Use o mesmo ID de cliente em todos os aparelhos para ver as mesmas construções.'}</p>
+      <p>${gOn ? `Conectada${Sync.g.error ? ' · ' + esc(Sync.g.error) : ''}. O arquivo ${NAME} fica na área privada do app no seu Google Drive (ou na pasta “Pepsi Doidão Workspace”, se você ligou essa opção no Workspace).` : 'Use o mesmo ID de cliente em todos os aparelhos para ver as mesmas construções.'}</p>
       <label class="fld" for="gClient">ID do cliente OAuth<input id="gClient" value="${esc(s.gClient)}" placeholder="0000000000-xxxxxxxx.apps.googleusercontent.com" autocomplete="off" spellcheck="false"></label>
       <div class="row"><button class="btn sun" data-act="connect">${gOn ? 'Sincronizar agora' : s.gWas ? 'Reconectar' : 'Conectar'}</button>${gOn || s.gWas ? `<button class="btn" data-act="disconnect">Desconectar</button>` : ''}</div>
       <details><summary>Como criar o ID do cliente (uma vez só)</summary><ol>
